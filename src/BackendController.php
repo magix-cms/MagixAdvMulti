@@ -4,37 +4,42 @@ declare(strict_types=1);
 namespace Plugins\MagixAdvMulti\src;
 
 use App\Backend\Controller\BaseController;
-use Plugins\MagixAdvMulti\db\AdvMultiAdminDb;
-use Plugins\MagixAdvMulti\src\IconScanner;
-use Magepattern\Component\HTTP\Request;
-use Magepattern\Component\Tool\SmartyTool;
-use Magepattern\Component\Tool\FormTool;
-use App\Component\Cache\CacheManager;
 use App\Backend\Db\RevisionsDb;
+use App\Backend\Db\ThemeDb;
+use App\Component\Cache\CacheManager;
+use Magepattern\Component\HTTP\Request;
+use Magepattern\Component\Tool\FormTool;
+use Magepattern\Component\Tool\SmartyTool;
+use Plugins\MagixAdvMulti\db\AdvMultiAdminDb;
 
 class BackendController extends BaseController
 {
+    private const ALLOWED_MODULES = ['home', 'product', 'pages', 'category', 'news', 'about'];
+
     public function run(): void
     {
-        SmartyTool::addTemplateDir('advmulti', ROOT_DIR . 'plugins' . DS . 'MagixAdvMulti' . DS . 'views' . DS . 'admin');
-        $action = $_GET['action'] ?? 'index';
+        SmartyTool::addTemplateDir('admin', ROOT_DIR . 'plugins' . DS . 'MagixAdvMulti' . DS . 'views' . DS . 'admin');
 
-        if ($action && method_exists($this, $action)) {
-            $this->$action();
-        } else {
-            $this->index();
-        }
+        $action = (string)($_GET['action'] ?? 'index');
+
+        match ($action) {
+            'loadList' => $this->loadList(),
+            'save'     => $this->save(),
+            'delete'   => $this->delete(),
+            'reorder'  => $this->reorder(),
+            default    => $this->index()
+        };
     }
 
     private function index(): void
     {
-        $db = new \Plugins\MagixAdvMulti\db\AdvMultiAdminDb();
+        $db = new AdvMultiAdminDb();
         $icons = IconScanner::getAvailableIcons();
 
-        // FIX : Récupération du thème actif
         try {
-            $themeDb = new \App\Backend\Db\ThemeDb();
-            $activeTheme = $themeDb->getCurrentTheme();
+            $themeDb = new ThemeDb();
+            $rawTheme = (string)$themeDb->getCurrentTheme();
+            $activeTheme = basename(preg_replace('/[^a-zA-Z0-9_-]/', '', $rawTheme)) ?: 'default';
         } catch (\Throwable $e) {
             $activeTheme = 'default';
         }
@@ -53,13 +58,15 @@ class BackendController extends BaseController
 
     private function loadList(): void
     {
-        if (ob_get_length()) ob_clean();
+        if (ob_get_length()) {
+            ob_clean();
+        }
 
-        $module = $_GET['module'] ?? '';
+        $module = FormTool::simpleClean((string)($_GET['module'] ?? ''));
         $idModule = (int)($_GET['id_module'] ?? 0);
         $idLang = (int)($this->defaultLang['id_lang'] ?? 1);
 
-        if (empty($module)) {
+        if ($module === '' || !in_array($module, self::ALLOWED_MODULES, true)) {
             echo '<div class="alert alert-warning">Paramètres manquants pour charger les points forts.</div>';
             return;
         }
@@ -69,26 +76,24 @@ class BackendController extends BaseController
 
         foreach ($items as &$item) {
             $fullData = $db->getItemById((int)$item['id_advmulti']);
-            $item['content'] = $fullData['content'] ?? [];
+            $item['content'] = is_array($fullData) ? ($fullData['content'] ?? []) : [];
 
-            // 🛡️ FIX : Déduction de la classe de base pour éviter le "rectangle vide"
-            $icon = $item['icon_advmulti'] ?? '';
-            $baseClass = 'ico'; // Par défaut pour icons.css
+            $icon = (string)($item['icon_advmulti'] ?? '');
+            $baseClass = 'ico';
 
             if (str_starts_with($icon, 'bi-')) {
                 $baseClass = 'bi';
             } elseif (str_starts_with($icon, 'fa-') || str_starts_with($icon, 'fas-')) {
-                $baseClass = 'fa'; // Support de FontAwesome
+                $baseClass = 'fa';
             }
 
-            // On crée une nouvelle variable contenant la classe complète (ex: "ico ico-star")
-            $item['icon_full_class'] = trim($baseClass . ' ' . $icon);
+            $item['icon_full_class'] = $icon !== '' ? trim($baseClass . ' ' . $icon) : '';
         }
+        unset($item);
 
         $columns = [
-            // On utilise la nouvelle clé icon_full_class et le type "icon"
-            'icon_full_class' => ['title' => 'Icône', 'type' => 'icon', 'class' => 'text-center text-primary fs-5', 'width' => '80px'],
-            'title_advmulti'  => ['title' => 'Titre', 'type' => 'text', 'class' => 'fw-bold text-dark'],
+            'icon_full_class'    => ['title' => 'Icône', 'type' => 'icon', 'class' => 'text-center text-primary fs-5', 'width' => '80px'],
+            'title_advmulti'     => ['title' => 'Titre', 'type' => 'text', 'class' => 'fw-bold text-dark'],
             'published_advmulti' => ['title' => 'Statut', 'type' => 'status', 'class' => 'text-center', 'width' => '120px']
         ];
 
@@ -106,37 +111,45 @@ class BackendController extends BaseController
 
     private function save(): void
     {
-        if (ob_get_length()) ob_clean();
+        if (ob_get_length()) {
+            ob_clean();
+        }
 
-        $token = Request::isPost('hashtoken') ? $_POST['hashtoken'] : '';
+        if (!Request::isMethod('POST')) {
+            $this->jsonResponse(false, 'Méthode non autorisée.');
+        }
+
+        $token = Request::isPost('hashtoken') ? (string)$_POST['hashtoken'] : '';
         if (!$this->session->validateToken($token)) {
             $this->jsonResponse(false, 'Session expirée ou jeton invalide.');
         }
 
         $idAdv    = (int)($_POST['id_advmulti'] ?? 0);
-        $itemType = FormTool::simpleClean($_POST['module_advmulti'] ?? 'home');
-        $itemId   = (int)($_POST['id_module'] ?? 0);
-        $icon     = FormTool::simpleClean($_POST['icon_advmulti'] ?? '');
+        $itemType = FormTool::simpleClean((string)($_POST['module_advmulti'] ?? 'home'));
+        $itemId   = max(0, (int)($_POST['id_module'] ?? 0));
+        $icon     = FormTool::simpleClean((string)($_POST['icon_advmulti'] ?? ''));
 
-        if (empty($itemType)) {
-            $this->jsonResponse(false, 'Les références du module sont obligatoires.');
+        if ($itemType === '' || !in_array($itemType, self::ALLOWED_MODULES, true)) {
+            $this->jsonResponse(false, 'Les références du module sont invalides.');
         }
 
         $db = new AdvMultiAdminDb();
-        $revDb = new RevisionsDb(); // Instance pour les révisions
+        $revDb = new RevisionsDb();
 
         try {
-            if ($idAdv === 0) {
-                $idAdv = $db->insertStructure([
+            $isAdd = ($idAdv === 0);
+
+            if ($isAdd) {
+                $newId = $db->insertStructure([
                     'module_advmulti' => $itemType,
                     'id_module'       => $itemId,
                     'icon_advmulti'   => $icon
                 ]);
 
-                if (!$idAdv) {
+                if (!$newId) {
                     $this->jsonResponse(false, 'Erreur lors de la création de la structure.');
                 }
-                $finalId = $idAdv;
+                $finalId = $newId;
             } else {
                 $finalId = $idAdv;
                 $db->updateStructure($idAdv, ['icon_advmulti' => $icon]);
@@ -144,44 +157,50 @@ class BackendController extends BaseController
 
             if (isset($_POST['title_advmulti']) && is_array($_POST['title_advmulti'])) {
                 foreach ($_POST['title_advmulti'] as $idLang => $title) {
-                    $cleanTitle = FormTool::simpleClean($title);
+                    $cleanTitle = FormTool::simpleClean((string)$title);
 
-                    if (!empty($cleanTitle)) {
-                        $desc = $_POST['desc_advmulti'][$idLang] ?? '';
+                    if ($cleanTitle !== '') {
+                        $desc = (string)($_POST['desc_advmulti'][$idLang] ?? '');
 
                         $db->saveContent($finalId, (int)$idLang, [
                             'title_advmulti'     => $cleanTitle,
                             'desc_advmulti'      => $desc,
-                            'url_advmulti'       => FormTool::simpleClean($_POST['url_advmulti'][$idLang] ?? ''),
-                            'blank_advmulti'     => (int)($_POST['blank_advmulti'][$idLang] ?? 0),
-                            'published_advmulti' => (int)($_POST['published_advmulti'][$idLang] ?? 0)
+                            'url_advmulti'       => FormTool::simpleClean((string)($_POST['url_advmulti'][$idLang] ?? '')),
+                            'blank_advmulti'     => ((int)($_POST['blank_advmulti'][$idLang] ?? 0) === 1) ? 1 : 0,
+                            'published_advmulti' => ((int)($_POST['published_advmulti'][$idLang] ?? 0) === 1) ? 1 : 0
                         ]);
 
-                        //  ENREGISTREMENT DE LA RÉVISION
-                        if (!empty($desc)) {
+                        if ($desc !== '') {
                             $revDb->saveRevision('magixadvmulti', $finalId, (int)$idLang, 'desc_advmulti', $desc);
                         }
                     }
                 }
             }
 
-            //  PURGE DU CACHE
             CacheManager::clearFrontend('magixadvmulti');
 
-            // On indique au JS si c'était un ajout ou une mise à jour
-            $isAdd = ((int)($_POST['id_advmulti'] ?? 0) === 0);
-            $this->jsonResponse(true, 'Point fort enregistré avec succès.', ['type' => $isAdd ? 'add' : 'update']);
-
-        } catch (\Exception $e) {
+            $this->jsonResponse(true, 'Point fort enregistré avec succès.', [
+                'type' => $isAdd ? 'add' : 'update'
+            ]);
+        } catch (\Throwable $e) {
             $this->jsonResponse(false, 'Erreur serveur : ' . $e->getMessage());
         }
     }
 
     private function delete(): void
     {
-        if (ob_get_length()) ob_clean();
-        $token = Request::isPost('hashtoken') ? $_POST['hashtoken'] : '';
-        if (!$this->session->validateToken($token)) $this->jsonResponse(false, 'Session expirée.');
+        if (ob_get_length()) {
+            ob_clean();
+        }
+
+        if (!Request::isMethod('POST')) {
+            $this->jsonResponse(false, 'Méthode non autorisée.');
+        }
+
+        $token = Request::isPost('hashtoken') ? (string)$_POST['hashtoken'] : '';
+        if (!$this->session->validateToken($token)) {
+            $this->jsonResponse(false, 'Session expirée.');
+        }
 
         $idAdv = (int)($_POST['id_advmulti'] ?? 0);
         if ($idAdv > 0) {
@@ -191,14 +210,24 @@ class BackendController extends BaseController
                 $this->jsonResponse(true, 'Supprimé avec succès.');
             }
         }
+
         $this->jsonResponse(false, 'Impossible de supprimer.');
     }
 
     private function reorder(): void
     {
-        if (ob_get_length()) ob_clean();
-        $token = Request::isPost('hashtoken') ? $_POST['hashtoken'] : '';
-        if (!$this->session->validateToken($token)) $this->jsonResponse(false, 'Session expirée.');
+        if (ob_get_length()) {
+            ob_clean();
+        }
+
+        if (!Request::isMethod('POST')) {
+            $this->jsonResponse(false, 'Méthode non autorisée.');
+        }
+
+        $token = Request::isPost('hashtoken') ? (string)$_POST['hashtoken'] : '';
+        if (!$this->session->validateToken($token)) {
+            $this->jsonResponse(false, 'Session expirée.');
+        }
 
         $orderedIds = $_POST['ids'] ?? [];
         if (!empty($orderedIds) && is_array($orderedIds)) {
@@ -208,6 +237,7 @@ class BackendController extends BaseController
                 $this->jsonResponse(true, 'Ordre mis à jour.');
             }
         }
+
         $this->jsonResponse(false, 'Erreur lors du tri.');
     }
 }
